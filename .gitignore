@@ -1,2 +1,14 @@
 # Bazel generated symlinks
 bazel-*
+
+# backup files
+*.bak
+
+# pdf files
+*.pdf
+
+# vs
+.vs/
+.vscode/
+*.vcxproj.user
+*.suo

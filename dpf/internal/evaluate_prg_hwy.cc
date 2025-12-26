@@ -49,6 +49,11 @@ namespace hn = hwy::HWY_NAMESPACE;
 
 #if HWY_TARGET == HWY_SCALAR
 
+// [函数说明] EvaluateSeedsHwy (标量版本包装)：
+//   在仅编译 scalar 目标时，直接委托给 EvaluateSeedsNoHwy。
+// [参数说明]
+//   num_seeds, num_levels: 见头文件；
+//   其他参数同 EvaluateSeedsNoHwy，只是省略了 num_correction_words（始终为 num_levels）。
 absl::Status EvaluateSeedsHwy(
     int64_t num_seeds, int num_levels, const absl::uint128* seeds_in,
     const bool* control_bits_in, const absl::uint128* paths,
@@ -67,6 +72,8 @@ absl::Status EvaluateSeedsHwy(
 // Converts a bool array to a block-level mask suitable for vectors described by
 // `d`. The mask value for each integer in the i-th block is set to input[i].
 // If `max_blocks > 0`, returns after reading `max_blocks` bools from `input`.
+// [翻译] 将布尔数组转换为适配向量 `d` 的掩码：将每个 128-bit 块对应的布尔值扩展到块内所有元素。
+// [翻译] 若 max_blocks > 0，则最多只读取 max_blocks 个块的布尔值，适用于尾部不足一向量的情况。
 template <typename D>
 auto MaskFromBools(D d, const bool* input, int max_blocks = 0) {
   using T = hn::TFromD<D>;
@@ -89,6 +96,8 @@ auto MaskFromBools(D d, const bool* input, int max_blocks = 0) {
 // for all integers in the i-th block is equal, and writes that value to
 // output[i]. If `max_blocks > 0`, returns after writing `max_blocks` bools to
 // `output`.
+// [翻译] 将向量掩码还原为布尔数组：假定每个 128-bit 块上的元素掩码相同，只取块内第一个元素的掩码作为该块布尔值。
+// [翻译] 若 max_blocks > 0，则只写入前 max_blocks 个块，配合尾部处理使用。
 template <typename D, typename M>
 void BoolsFromMask(D d, M mask, bool* output, int max_blocks = 0) {
   using T = hn::TFromD<D>;
@@ -106,6 +115,9 @@ void BoolsFromMask(D d, M mask, bool* output, int max_blocks = 0) {
   }
 }
 
+// [函数说明] IfThenElseMask: 在掩码级别做条件选择，相当于 condition ? true_value : false_value。
+// [参数说明] condition: 条件掩码；true_value/false_value: 两个候选掩码。
+// [返回说明] 返回按位从 true_value 或 false_value 拷贝的结果掩码。
 template <typename M>
 M IfThenElseMask(M condition, M true_value, M false_value) {
   return hn::Or(hn::And(condition, true_value),
@@ -114,6 +126,7 @@ M IfThenElseMask(M condition, M true_value, M false_value) {
 
 // Returns a mask that is `true` on all blocks where `input[i] & (1 << index)`
 // is nonzero. The mask is a 64-bit-level mask, suitable for AES hashing.
+// [翻译] 判断某个路径位是否被置位：对每个 128-bit 块，测试其第 index 位是否为 1，返回 64-bit 粒度的掩码向量。
 template <typename V, typename D>
 auto IsBitSet(D d, const V input, int index) {
   // First create a 128-bit block with the `index`-th bit set.
@@ -143,10 +156,24 @@ auto IsBitSet(D d, const V input, int index) {
 
 // Dummy struct to get HWY_ALIGN as a number, for testing if an array of
 // absl::uint128 is aligned.
+// [翻译] 利用 HWY_ALIGN 对齐的虚拟结构体，用于判断 absl::uint128 数组是否按 Highway 要求对齐。
 struct HWY_ALIGN Aligned128 {
   absl::uint128 _;
 };
 
+// [函数说明] EvaluateSeedsHwy (SIMD 版本)：
+//   使用 Highway 向量化对多组 seeds 做 DPF 树的多层展开和校正。
+// [参数说明]
+//   num_seeds: 输入 seeds 个数；
+//   num_levels: 要展开的层数；
+//   num_correction_words: 校正词总数，见头文件；
+//   seeds_in/control_bits_in/paths: 输入数组；
+//   paths_rightshift: 右移位数；
+//   correction_seeds/correction_controls_*: 校正词数组；
+//   prg_left/prg_right: PRG；
+//   seeds_out/control_bits_out: 输出数组，可与输入重叠。
+// [返回说明]
+//   成功时返回 OK；AES 密钥初始化失败时返回 INTERNAL；输入为空时直接返回 OK。
 absl::Status EvaluateSeedsHwy(
     int64_t num_seeds, int num_levels, int num_correction_words,
     const absl::uint128* seeds_in, const bool* control_bits_in,
@@ -156,6 +183,7 @@ absl::Status EvaluateSeedsHwy(
     const Aes128FixedKeyHash& prg_right, absl::uint128* seeds_out,
     bool* control_bits_out) {
   // Exit early if inputs are empty.
+  // [翻译] 若没有种子或层数为 0，直接返回（无事可做）。
   if (num_seeds == 0 || num_levels == 0) {
     return absl::OkStatus();
   }
@@ -173,6 +201,8 @@ absl::Status EvaluateSeedsHwy(
   // - the inputs are aligned,
   // - the number of bytes in a vector is at least 16, and
   // - the number of bytes in a vector is a multiple of 16.
+  // [翻译] 仅在以下条件满足时启用 Highway 路径：所有关键数组按 128-bit 对齐，且向量字节数 >=16 且为 16 的倍数。
+  // [翻译] 否则退回标量 EvaluateSeedsNoHwy，避免未对齐访问导致性能退化或未定义行为。
   if (ABSL_PREDICT_FALSE(!is_aligned || hn::Lanes(d8) < 16 ||
                          hn::Lanes(d8) % 16 != 0)) {
     return EvaluateSeedsNoHwy(
@@ -183,6 +213,7 @@ absl::Status EvaluateSeedsHwy(
   }
 
   // Do AES key schedule.
+  // [翻译] 使用 OpenSSL 为左右 PRG 密钥做一次 AES 密钥扩展，供后续多次加密调用使用。
   HWY_ALIGN AES_KEY expanded_key_0;
   HWY_ALIGN AES_KEY expanded_key_1;
   int openssl_status = AES_set_encrypt_key(
@@ -213,10 +244,12 @@ absl::Status EvaluateSeedsHwy(
   const uint8_t* paths_ptr = reinterpret_cast<const uint8_t*>(paths);
   uint8_t* seeds_out_ptr = reinterpret_cast<uint8_t*>(seeds_out);
   // Four vectors at a time.
+  // [翻译] 主循环一次处理 4 个向量（即 4 * blocks_per_vec 个 128-bit 块），提高吞吐率。
   int64_t i = 0;
   for (; i + 4 * bytes_per_vec <= num_bytes; i += 4 * bytes_per_vec) {
     const int64_t start_block = i / sizeof(absl::uint128);
     // Load initial seeds and paths into vectors.
+    // [翻译] 载入 4 组初始种子和路径值到 SIMD 寄存器，并构造控制比特掩码。
     auto vec_0 = hn::Load(d8, seeds_in_ptr + i);
     auto vec_1 = hn::Load(d8, seeds_in_ptr + i + 1 * bytes_per_vec);
     auto vec_2 = hn::Load(d8, seeds_in_ptr + i + 2 * bytes_per_vec);
@@ -234,6 +267,9 @@ absl::Status EvaluateSeedsHwy(
         MaskFromBools(d64, control_bits_in + start_block + 3 * blocks_per_vec);
     for (int j = 0; j < num_levels; ++j) {
       // Convert path bits to masks and evaluate PRG.
+      // [翻译] 对每一层 j：
+      // [翻译] - 从 paths 中取出当前层对应的路径位，转换为左右分支掩码；
+      // [翻译] - 使用 HashFourWithKeyMask 根据掩码选择左/右 AES 密钥进行加密，得到下一层的 seeds（仍存入 vec_* 中）。
       const int bit_index = num_levels - j - 1 + paths_rightshift;
       const auto path_mask_0 = IsBitSet(d8, path_0, bit_index);
       const auto path_mask_1 = IsBitSet(d8, path_1, bit_index);
@@ -246,6 +282,7 @@ absl::Status EvaluateSeedsHwy(
           vec_2, vec_3);
 
       // Apply correction.
+      // [翻译] 应用种子校正词：如果某块控制比特为 1，则将 correction_seed XOR 到该块种子上。
       if (correction_words_per_level == 1) {
         const auto correction_seed = hn::LoadDup128(
             d64, reinterpret_cast<const uint64_t*>(correction_seeds + j));
@@ -301,6 +338,7 @@ absl::Status EvaluateSeedsHwy(
       }
 
       // Extract control bit for next level.
+      // [翻译] 从每个 128-bit 种子的最低位提取下一层控制比特，并清零该位返回新的种子值。
       const auto next_control_mask_0 = IsBitSet(d8, vec_0, 0);
       const auto next_control_mask_1 = IsBitSet(d8, vec_1, 0);
       const auto next_control_mask_2 = IsBitSet(d8, vec_2, 0);
@@ -311,6 +349,7 @@ absl::Status EvaluateSeedsHwy(
       vec_3 = hn::And(vec_3, clear_lowest_bit);
 
       // Perform control bit correction.
+      // [翻译] 控制比特校正：根据路径位选择左/右控制比特校正词，与当前控制比特掩码按位与再异或到下一层控制掩码上。
       auto correction_control_mask_0 = mask_all_zero,
            correction_control_mask_1 = mask_all_zero,
            correction_control_mask_2 = mask_all_zero,
@@ -376,6 +415,7 @@ absl::Status EvaluateSeedsHwy(
                   (hn::And(control_mask_3, correction_control_mask_3)));
     }
     // Write the evaluated outputs to memory.
+    // [翻译] 把计算好的新种子写回 seeds_out，对应块的控制比特掩码也转换为布尔数组写入 control_bits_out。
     hn::Store(vec_0, d8, seeds_out_ptr + i);
     hn::Store(vec_1, d8, seeds_out_ptr + i + 1 * bytes_per_vec);
     hn::Store(vec_2, d8, seeds_out_ptr + i + 2 * bytes_per_vec);
@@ -391,6 +431,7 @@ absl::Status EvaluateSeedsHwy(
   ABSL_DCHECK_GT(i + 4 * bytes_per_vec, num_bytes);
 
   // Single full vectors.
+  // [翻译] 处理剩余不少于一个向量但少于 4 个向量的完整块，一次只处理一个向量。
   for (; i + bytes_per_vec <= num_bytes; i += bytes_per_vec) {
     const int64_t start_block = i / sizeof(absl::uint128);
     auto vec = hn::Load(d8, seeds_in_ptr + i);
@@ -458,6 +499,7 @@ absl::Status EvaluateSeedsHwy(
   ABSL_DCHECK_GT(i + bytes_per_vec, num_bytes);
 
   // Elements less than a full vector.
+  // [翻译] 处理最后不足一个向量的尾块：拷贝到临时对齐缓冲区，使用 MaskedLoad/Store 与 FirstN 掩码安全访问。
   int remaining_blocks = num_seeds - i / sizeof(absl::uint128);
   if (remaining_blocks > 0) {
     const int64_t start_block = i / sizeof(absl::uint128);
@@ -465,6 +507,7 @@ absl::Status EvaluateSeedsHwy(
     // Copy to a buffer first, to ensure we have at least bytes_per_vec bytes
     // to read. Calling MaskedLoad directly instead might lead to out-of-bounds
     // accesses.
+    // [翻译] 先把剩余种子和路径复制到对齐缓冲区，避免 MaskedLoad 直接跨界访问原数组。
     auto buffer = hwy::AllocateAligned<absl::uint128>(2 * blocks_per_vec);
     if (buffer == nullptr) {
       return absl::ResourceExhaustedError("Memory allocation error");
@@ -529,6 +572,7 @@ absl::Status EvaluateSeedsHwy(
                              (hn::And(control_mask, correction_control_mask)));
     }
     // Store back into buffer, then copy to seeds_out.
+    // [翻译] 将 SIMD 结果存回缓冲区，再拷贝到真正的输出数组 seeds_out，对应的控制比特也写回。
     hn::Store(vec, d8, buffer_ptr);
     std::copy_n(buffer.get(), remaining_blocks, seeds_out + start_block);
     BoolsFromMask(d64, control_mask, control_bits_out + start_block,
@@ -563,12 +607,14 @@ absl::Status EvaluateSeedsNoHwy(
   constexpr int64_t max_batch_size = Aes128FixedKeyHash::kBatchSize;
 
   // Allocate buffers.
+  // [翻译] 标量实现也会按批次分块处理，预先分配左右 PRG 输出缓冲和临时控制比特数组，以提高 cache 友好性。
   std::vector<absl::uint128> buffer_left, buffer_right;
   buffer_left.resize(max_batch_size);
   buffer_right.resize(max_batch_size);
   BitVector path_bits(max_batch_size), control_bits(max_batch_size);
 
   // Perform DPF evaluation in blocks.
+  // [翻译] 分批对种子进行 DPF 评估：每批最多 kBatchSize 个元素，逐层遍历并应用路径和校正。
   for (int64_t start_block = 0; start_block < num_seeds;
        start_block += max_batch_size) {
     int64_t current_batch_size =
@@ -578,6 +624,8 @@ absl::Status EvaluateSeedsNoHwy(
       // Evaluate PRG. We evaluate both left and right expansions, but only use
       // one of them (depending on path_bits). This seems to be faster than
       // first sorting the seeds by path_bits and then expanding.
+      // [翻译] 每一层都对当前 seeds 执行左、右两个 PRG 扩展，再根据路径位选择其中一边；
+      // [翻译] 实测直接双边扩展再选择比先按路径分组再扩展更快。
       absl::Span<const absl::uint128> seeds =
           absl::MakeConstSpan((level == 0 ? seeds_in : seeds_out) + start_block,
                               current_batch_size);
@@ -604,6 +652,7 @@ absl::Status EvaluateSeedsNoHwy(
       // Compute correction. Making a copy here a copy here improves pipelining
       // by not updating result.control_bits in place. Do benchmarks before
       // removing this.
+      // [翻译] 对控制比特做拷贝再更新，避免就地更新影响流水线性能；注释提示如要改动需先做基准测试验证影响。
       std::copy_n(
           &(level == 0 ? control_bits_in : control_bits_out)[start_block],
           current_batch_size, &control_bits[0]);
@@ -611,6 +660,7 @@ absl::Status EvaluateSeedsNoHwy(
       for (int i = 0; i < current_batch_size; ++i) {
         if (num_correction_words > num_levels) {
           // We have num_levels * num_seeds correction words.
+          // [翻译] 若存在针对每个种子独立的校正词，则索引为 level * num_seeds + 全局种子下标。
           correction_index = level * num_seeds + start_block + i;
         }
         if (control_bits[i]) {
@@ -644,6 +694,7 @@ absl::Status EvaluateSeeds(
     const Aes128FixedKeyHash& prg_right, absl::uint128* seeds_out,
     bool* control_bits_out) {
   // Check that we either have one or `num_seeds` correction words per level.
+  // [翻译] 约束：每层要么只有一个校正词（共享），要么有 num_seeds 个校正词（逐种子），否则认为配置不合法。
   if (num_correction_words != num_levels &&
       num_correction_words != num_levels * num_seeds) {
     return absl::InvalidArgumentError(
